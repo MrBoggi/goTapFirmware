@@ -1,6 +1,6 @@
 # goTapFirmware agent profile
 
-Read `../goTOV-Interfaces/AGENTS.md` and the relevant role playbook first.
+Read `../goTOV-platform/goTOV-Interfaces/AGENTS.md` and the relevant role playbook first.
 This repository contains the ESP32-S3/Arduino/PlatformIO tap-display firmware;
 `config.h` remains ignored and credentials must never enter source or logs.
 
@@ -8,8 +8,8 @@ This repository contains the ESP32-S3/Arduino/PlatformIO tap-display firmware;
 
 Any backend API, OTA payload, firmware protocol, or shared configuration used
 outside this repository requires a versioned contract in
-`../goTOV-Interfaces/<domain>/<version>/`. Start shared work with the active
-priority/status under `../goTOV-Interfaces/agents/work/`, then load only the
+`../goTOV-platform/goTOV-Interfaces/<domain>/<version>/`. Start shared work with the active
+priority/status under `../goTOV-platform/goTOV-Interfaces/agents/work/`, then load only the
 named contract and affected firmware path. `Skills/` is optional reference
 material: read one relevant file only, never the directory wholesale.
 
