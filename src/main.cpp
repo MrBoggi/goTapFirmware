@@ -6,8 +6,8 @@
  * Display lib: esp32_smartdisplay (handles ST7262 + GT911 initialisation)
  *
  * Flow:
- *   setup() → WiFi → display + LVGL → UI init → first API fetch
- *   loop()  → lv_timer_handler() → 60-s polling → WiFi reconnect
+ *   setup() → display + LVGL → UI init → network task
+ *   loop()  → lv_timer_handler() → non-blocking result polling
  */
 
 #include <Arduino.h>
@@ -17,7 +17,7 @@
 #include "gotap_config.h"   // MUST be included before any module that uses its defines
 #include "version.h"        // Auto-generated firmware version
 #include "settings.h"
-#include "wifi_manager.h"
+#include "network.h"
 #include "api_client.h"
 #include "ui.h"
 #include <time.h>
@@ -25,7 +25,7 @@
 // ------------------------------------------------------------------
 // Timing & State
 // ------------------------------------------------------------------
-uint32_t g_lastRefreshMs = 0;
+
 static bool g_isScreenSleeping = false;
 // ------------------------------------------------------------------
 void setup() {
@@ -48,19 +48,11 @@ void setup() {
 
     Serial.println("[Main] Display initialised (Portrait)");
 
-    // 2. WiFi (blocking – restarts if it cannot connect)
-    wifiConnect();
-
-    // 3. UI
     uiInit();
-
-    // 4. Initial data fetch
-    TapData data{};
-    if (!fetchTapDisplay(data)) data.isEmpty = true;
-    uiShowIdle(data);
-
-
-    g_lastRefreshMs = millis();
+    TapData initial{};
+    initial.isEmpty = true;
+    uiShowIdle(initial);
+    if (!networkStart()) Serial.println("[Main] Network worker unavailable");
     Serial.println("[Main] Setup complete");
 }
 
@@ -77,17 +69,8 @@ void loop() {
     // LVGL timer handler – must be called frequently (every few ms)
     lv_timer_handler();
 
-    // 60-second API polling (millis-based, non-blocking)
-    uint32_t now = millis();
-    if (now - g_lastRefreshMs >= DISPLAY_REFRESH_INTERVAL_MS) {
-        g_lastRefreshMs = now;
-        TapData data{};
-        if (fetchTapDisplay(data)) {
-            uiShowIdle(data);
-        }
-    }
-
-    wifiReconnectIfNeeded();
+    uiPollNetwork();
+    vTaskDelay(1);
 
     // Screen Auto-Sleep Logic (Check every loop)
     uint32_t inactiveMs = lv_display_get_inactive_time(lv_display_get_default());

@@ -33,3 +33,4 @@ void uiShowPourSelector(const TapData& data);
  *        Non-blocking – uses an LVGL timer callback internally.
  */
 void uiShowConfirmation();
+void uiPollNetwork();

@@ -48,7 +48,7 @@ struct TapData {
  * @param[out] out  Populated TapData struct on success.
  * @return true on success, false on HTTP/parse error.
  */
-bool fetchTapDisplay(TapData& out);
+bool fetchTapDisplay(TapData& out, const char* tapId);
 
 /**
  * @brief Register a pour via POST /api/kegs/{kegID}/pour.
@@ -56,7 +56,7 @@ bool fetchTapDisplay(TapData& out);
  * @param liters  Volume poured in litres (e.g. 0.25, 0.33, 0.44, 0.50).
  * @return true on success (HTTP 200/201), false otherwise.
  */
-bool postPour(const char* kegId, float liters);
+bool postPour(const char* kegId, float liters, const char* tapId);
 
 /**
  * @brief Fetch list of available taps.

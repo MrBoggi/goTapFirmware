@@ -10,8 +10,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 
-static constexpr uint8_t  WIFI_MAX_RETRIES    = 30;   // 30 × 500 ms = 15 s
-static constexpr uint16_t WIFI_RETRY_DELAY_MS = 500;
+static uint32_t lastAttempt;
 
 // NTP settings
 static const char* NTP_SERVER = "pool.ntp.org";
@@ -22,37 +21,14 @@ void wifiConnect() {
     WiFi.mode(WIFI_STA);
     WiFi.begin(GOTAP_WIFI_SSID, GOTAP_WIFI_PASSWORD);
 
-    uint8_t retries = 0;
-    while (WiFi.status() != WL_CONNECTED) {
-        delay(WIFI_RETRY_DELAY_MS); // acceptable in setup() only
-        Serial.print('.');
-        if (++retries >= WIFI_MAX_RETRIES) {
-            Serial.println("\n[WiFi] Failed to connect. Restarting...");
-            ESP.restart();
-        }
-    }
-
-    Serial.printf("\n[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
-
-    // Sync time
-    syncTime();
-}
-
-void syncTime() {
-    Serial.println("[NTP] Synchronizing time...");
+    lastAttempt = millis();
     configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
-
-    struct tm timeinfo;
-    if (!getLocalTime(&timeinfo)) {
-        Serial.println("[NTP] Failed to obtain time");
-        return;
-    }
-    Serial.println("[NTP] Time synchronized");
 }
 
 void wifiReconnectIfNeeded() {
-    if (WiFi.status() != WL_CONNECTED) {
-        Serial.println("[WiFi] Connection lost – reconnecting...");
+    const uint32_t now = millis();
+    if (WiFi.status() != WL_CONNECTED && now - lastAttempt >= 15000) {
+        lastAttempt = now;
         WiFi.reconnect();
     }
 }

@@ -16,13 +16,14 @@
 // Helpers
 // ------------------------------------------------------------------
 
-static bool httpGet(const char* url, String& responseBody) {
+static bool httpGet(const char* url, String& responseBody, bool* empty = nullptr) {
     if (WiFi.status() != WL_CONNECTED) {
         Serial.println("[API] WiFi not connected – skipping GET");
         return false;
     }
 
     HTTPClient http;
+    http.setConnectTimeout(HTTP_TIMEOUT_MS);
     http.setTimeout(HTTP_TIMEOUT_MS);
     http.begin(url);
 
@@ -30,7 +31,7 @@ static bool httpGet(const char* url, String& responseBody) {
 
     int code = http.GET();
     if (code == HTTP_CODE_NO_CONTENT) {
-        // 204 – no beer on tap
+        if (empty) *empty = true;
         Serial.printf("[API] GET %s returned %d (No Content)\n", url, code);
         http.end();
         return false;
@@ -50,16 +51,15 @@ static bool httpGet(const char* url, String& responseBody) {
 // Public API
 // ------------------------------------------------------------------
 
-bool fetchTapDisplay(TapData& out) {
+bool fetchTapDisplay(TapData& out, const char* tapId) {
     // Build URL
     char url[256];
-    snprintf(url, sizeof(url), "%s/taps/%s/display", API_BASE_URL, settingsGetTapId());
+    snprintf(url, sizeof(url), "%s/taps/%s/display", API_BASE_URL, tapId);
 
     String body;
-    if (!httpGet(url, body)) {
-        // 204 or error → show empty tap
-        out.isEmpty = true;
-        return false;
+    out = {};
+    if (!httpGet(url, body, &out.isEmpty)) {
+        return out.isEmpty; // A 204 clears the screen, transport failures remain unknown.
     }
 
     // Parse JSON
@@ -91,13 +91,13 @@ bool fetchTapDisplay(TapData& out) {
         out.logoUrl[0] = '\0';
     }
 
-    out.isEmpty = false;
+    out.isEmpty = out.kegId[0] == 0;
     Serial.printf("[API] Tap data: %s (%.1f%% ABV, %.1f L left)\n", out.beerName, out.abv, out.remainingLiters);
     Serial.printf("[API] Final Logo URL: %s\n", out.logoUrl);
     return true;
 }
 
-bool postPour(const char* kegId, float liters) {
+bool postPour(const char* kegId, float liters, const char* tapId) {
     if (WiFi.status() != WL_CONNECTED) {
         Serial.println("[API] WiFi not connected – skipping POST");
         return false;
@@ -108,9 +108,10 @@ bool postPour(const char* kegId, float liters) {
 
     // Build JSON body
     char body[128];
-    snprintf(body, sizeof(body), "{\"liters\":%.2f,\"source\":\"esp32-%s\"}", liters, settingsGetTapId());
+    snprintf(body, sizeof(body), "{\"liters\":%.2f,\"source\":\"esp32-%s\"}", liters, tapId);
 
     HTTPClient http;
+    http.setConnectTimeout(HTTP_TIMEOUT_MS);
     http.setTimeout(HTTP_TIMEOUT_MS);
     http.begin(url);
     http.addHeader("Content-Type", "application/json");
@@ -171,6 +172,8 @@ bool updateTapBranch(const char* tapId, const char* branch) {
     snprintf(jsonBody, sizeof(jsonBody), "{\"targetBranch\":\"%s\"}", branch);
 
     HTTPClient http;
+    http.setConnectTimeout(HTTP_TIMEOUT_MS);
+    http.setTimeout(HTTP_TIMEOUT_MS);
     http.begin(url);
     http.addHeader("Content-Type", "application/json");
 

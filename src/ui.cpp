@@ -20,8 +20,9 @@
 #define OTA_DEFAULT_BRANCH "main"
 #endif
 #include <lvgl.h>
-#include <HTTPClient.h>
-#include <WiFi.h>
+#include "network.h"
+#include "gotap_config.h"
+#include "logo_dimensions.h"
 
 // ------------------------------------------------------------------
 // Internal state
@@ -40,7 +41,18 @@ static lv_obj_t* g_btnDev = nullptr;
 static lv_obj_t* g_labelTapTitle = nullptr;
 static lv_obj_t* g_iconBranch = nullptr;
 
-extern uint32_t g_lastRefreshMs;
+static uint32_t g_nextRefresh;
+static lv_obj_t* g_networkNotice;
+static uint32_t g_noticeExpiry;
+static bool g_pourPending;
+static bool g_fresh;
+static bool g_offline;
+
+static void notice(const char* text, uint32_t duration = 3500) {
+    lv_label_set_text(g_networkNotice, text);
+    lv_obj_remove_flag(g_networkNotice, LV_OBJ_FLAG_HIDDEN);
+    g_noticeExpiry = millis() + duration;
+}
 
 // Idle-screen widgets
 static lv_obj_t* g_logoContainer = nullptr;
@@ -48,13 +60,13 @@ static lv_obj_t* g_imgLogo       = nullptr;
 static lv_obj_t* g_labelName     = nullptr;
 static lv_obj_t* g_labelAbv    = nullptr;
 static lv_obj_t* g_labelVolume = nullptr;
-static lv_obj_t* g_spinnerLoad = nullptr;
+static lv_obj_t* g_logoFallback = nullptr;
 static lv_obj_t* g_labelEmpty  = nullptr;
 
 // LVGL v9 image descriptor + PSRAM buffer for downloaded logo
 static lv_image_dsc_t g_logoDsc       = {};
 static uint8_t*       g_logoBuffer    = nullptr;
-static size_t         g_logoBufferSz  = 0;
+
 
 // ------------------------------------------------------------------
 // Colour palette (Tæsse ØlVerksted)
@@ -83,7 +95,7 @@ static void rebootBtnCb(lv_event_t* e);
 static void branchMainCb(lv_event_t* e);
 static void branchDevCb(lv_event_t* e);
 static void confirmTimerCb(lv_timer_t* t);
-static bool downloadLogo(const char* url);
+static bool installLogo(uint8_t* bytes, size_t length);
 
 // ------------------------------------------------------------------
 // Public
@@ -104,10 +116,18 @@ void uiInit() {
     buildConfigScreen();
 
     lv_screen_load(g_screenIdle);
+    g_networkNotice = lv_label_create(lv_layer_top());
+    lv_obj_set_style_bg_color(g_networkNotice, COL_BG, 0);
+    lv_obj_set_style_bg_opa(g_networkNotice, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(g_networkNotice, COL_WHITE, 0);
+    lv_obj_set_style_pad_all(g_networkNotice, 8, 0);
+    lv_obj_align(g_networkNotice, LV_ALIGN_BOTTOM_MID, 0, -8);
+    g_nextRefresh = millis();
+    notice("Kobler til ...");
 }
 
 void uiShowIdle(const TapData& data) {
-    memcpy(&g_currentData, &data, sizeof(TapData));
+    if (&data != &g_currentData) g_currentData = data;
 
     // Oppdater overskrift med kran-nummer (issue #9)
     char titleBuf[32];
@@ -134,19 +154,9 @@ void uiShowIdle(const TapData& data) {
     } else {
         lv_obj_add_flag(g_labelEmpty, LV_OBJ_FLAG_HIDDEN);
 
-        // Show spinner while fetching logo
-        lv_obj_remove_flag(g_spinnerLoad, LV_OBJ_FLAG_HIDDEN);
-        lv_refr_now(nullptr);
-
-        if (downloadLogo(data.logoUrl)) {
-            lv_image_cache_drop(&g_logoDsc);
-            lv_image_set_src(g_imgLogo, &g_logoDsc);
-            lv_obj_remove_flag(g_logoContainer, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(g_logoContainer, LV_OBJ_FLAG_HIDDEN);
-        }
-
-        lv_obj_add_flag(g_spinnerLoad, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(g_logoContainer, LV_OBJ_FLAG_HIDDEN);
+        if (g_logoBuffer) lv_obj_add_flag(g_logoFallback, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_remove_flag(g_logoFallback, LV_OBJ_FLAG_HIDDEN);
 
         // Text labels
         lv_label_set_text(g_labelName, data.beerName);
@@ -169,7 +179,7 @@ void uiShowIdle(const TapData& data) {
 }
 
 void uiShowPourSelector(const TapData& data) {
-    memcpy(&g_currentData, &data, sizeof(TapData));
+    if (&data != &g_currentData) g_currentData = data;
     lv_screen_load_anim(g_screenPour, LV_SCR_LOAD_ANIM_MOVE_TOP, 200, 0, false);
 }
 
@@ -192,199 +202,38 @@ void uiShowConfirmation() {
 }
 
 // ------------------------------------------------------------------
-// Custom Stream for PSRAM Logo Buffer
-// ------------------------------------------------------------------
-class LogoStream : public Stream {
-private:
-    uint8_t* _buf;
-    size_t _cap;
-    size_t _len;
-
-public:
-    LogoStream(uint8_t* buf, size_t cap) : _buf(buf), _cap(cap), _len(0) {}
-
-    size_t write(uint8_t data) override {
-        if (_len < _cap) {
-            _buf[_len++] = data;
-            return 1;
-        }
-        return 0; // Buffer full
-    }
-
-    size_t write(const uint8_t *buffer, size_t size) override {
-        size_t space = _cap - _len;
-        size_t toWrite = (size < space) ? size : space;
-        if (toWrite > 0) {
-            memcpy(_buf + _len, buffer, toWrite);
-            _len += toWrite;
-        }
-        return toWrite;
-    }
-
-    int available() override { return 0; }
-    int read() override { return -1; }
-    int peek() override { return -1; }
-};
-
-// ------------------------------------------------------------------
-// Private: Download logo to PSRAM
-// ------------------------------------------------------------------
-
-// Extractor helper to bypass LVGL v9 memory size bug
-static bool getJpegSize(const uint8_t* data, size_t len, int32_t* w, int32_t* h) {
-    if (len < 4 || data[0] != 0xFF || data[1] != 0xD8) return false;
-    size_t i = 2;
-    while (i < len - 8) {
-        if (data[i] == 0xFF) {
-            uint8_t marker = data[i + 1];
-            if (marker == 0xFF) { i++; continue; } // Padding bytes
-            if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) { // SOF markers contain dimensions
-                *h = (data[i + 5] << 8) | data[i + 6];
-                *w = (data[i + 7] << 8) | data[i + 8];
-                return true;
-            }
-            if (marker == 0xDA || marker == 0xD9) { // SOS (Start of Scan) or EOI
-                break;
-            }
-            size_t block_len = (data[i + 2] << 8) | data[i + 3];
-            i += 2 + block_len;
-        } else {
-            i++;
-        }
-    }
-    return false;
-}
-
-static bool getPngSize(const uint8_t* data, size_t len, int32_t* w, int32_t* h) {
-    if (len < 24) return false;
-    // PNG signature
-    if (data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47) {
-        // IHDR chunk: width is at offset 16, height at 20
-        *w = (data[16] << 24) | (data[17] << 16) | (data[18] << 8) | data[19];
-        *h = (data[20] << 24) | (data[21] << 16) | (data[22] << 8) | data[23];
-        return true;
-    }
-    return false;
-}
-
-static bool downloadLogo(const char* url) {
-    if (!url || url[0] == '\0' || WiFi.status() != WL_CONNECTED) return false;
-
-    HTTPClient http;
-    http.setTimeout(5000);
-    http.begin(url);
-    Serial.printf("[UI] Downloading logo from: %s\n", url);
-    int code = http.GET();
-    if (code != HTTP_CODE_OK) {
-        Serial.printf("[UI] Download failed: GET %s returned %d\n", url, code);
-        http.end();
-        return false;
-    }
-
-    int len = http.getSize();
-    Serial.printf("[UI] Content-Length: %d bytes\n", len);
-    // Add 32 bytes padding to safely inject the dummy JFIF block if needed
-    size_t allocSz = ((len > 0) ? (size_t)len : 2500 * 1024) + 32;
-
-    if (len <= 0) Serial.println("[UI] Logo size unknown (chunked?) - using 2.5MB buffer");
-
-    if (allocSz > 3000 * 1024) {
-        Serial.printf("[UI] Logo too large: %d bytes\n", len);
-        http.end();
-        return false;
-    }
-
-    if (!g_logoBuffer || g_logoBufferSz < allocSz) {
+// Called only on the LVGL task, after ownership transfers from the worker.
+static bool installLogo(uint8_t* bytes, size_t length) {
+    lv_obj_add_flag(g_logoContainer, LV_OBJ_FLAG_HIDDEN);
+    if (g_logoBuffer) {
+        lv_image_set_src(g_imgLogo, nullptr);
+        lv_image_cache_drop(&g_logoDsc);
         free(g_logoBuffer);
-        g_logoBuffer   = (uint8_t*)heap_caps_malloc(allocSz, MALLOC_CAP_SPIRAM);
-        g_logoBufferSz = g_logoBuffer ? allocSz : 0;
+        g_logoBuffer = nullptr;
     }
-    if (!g_logoBuffer) { Serial.println("[UI] PSRAM alloc failed"); http.end(); return false; }
-
-    // Use custom Stream wrapper to properly handle chunked decoding (writeToStream handles the decoding chunk headers)
-    LogoStream ls(g_logoBuffer, g_logoBufferSz);
-    int written = http.writeToStream(&ls);
-    http.end();
-
-    if (written <= 0) {
-        Serial.printf("[UI] Download failed or empty: %d\n", written);
+    if (!bytes) return false;
+    int32_t width = 0, height = 0;
+    bool png = getPngSize(bytes, length, &width, &height);
+    if ((!png && !getJpegSize(bytes, length, &width, &height)) ||
+        width <= 0 || height <= 0 || width > 2048 || height > 2048) {
+        free(bytes);
         return false;
     }
-
-    if (len > 0 && written != len) {
-        Serial.printf("[UI] Download mismatch: expected %d, got %d\n", len, written);
-        return false;
-    }
-
-    size_t rx = (size_t)written;
-
-    // Log the first few bytes to verify format (JPEG: FF D8 FF...)
-    if (rx > 4) {
-        Serial.printf("[UI] Header bytes: %02X %02X %02X %02X\n",
-                      g_logoBuffer[0], g_logoBuffer[1], g_logoBuffer[2], g_logoBuffer[3]);
-    }
-
-    // LVGL v9 BUG WORKAROUND:
-    // LVGL's internal `is_jpg()` strictly requires an APP0 "JFIF" marker block
-    // to identify a JPEG, but many APIs return valid stripped JPEGs (e.g. FF D8 FF DB...).
-    // If we detect a stripped JPEG, we inject a dummy JFIF APP0 block.
-    if (rx > 4 && g_logoBuffer[0] == 0xFF && g_logoBuffer[1] == 0xD8 && g_logoBuffer[2] != 0xE0) {
-        const uint8_t jfif_app0[18] = {
-            0xFF, 0xE0, 0x00, 0x10,
-            0x4A, 0x46, 0x49, 0x46, 0x00,
-            0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00
-        };
-
-        // Ensure we have enough capacity
-        if (rx + 18 <= g_logoBufferSz) {
-            memmove(&g_logoBuffer[2 + 18], &g_logoBuffer[2], rx - 2);
-            memcpy(&g_logoBuffer[2], jfif_app0, 18);
-            rx += 18;
-            Serial.println("[UI] Applied dummy JFIF APP0 header to bypass LVGL v9 bug");
-        } else {
-            Serial.println("[UI] Buffer too small to inject JFIF header!");
-        }
-    }
-
-    // LVGL v9 image descriptor (raw JPEG/PNG)
+    g_logoBuffer = bytes;
     g_logoDsc = {};
-    g_logoDsc.header.magic    = LV_IMAGE_HEADER_MAGIC;
-    g_logoDsc.header.cf       = LV_COLOR_FORMAT_RAW;
-    g_logoDsc.header.w        = 0;
-    g_logoDsc.header.h        = 0;
-    g_logoDsc.data_size       = (uint32_t)rx;
-    g_logoDsc.data            = g_logoBuffer;
-
-    // LVGL BUG WORKAROUND: Raw memory sources require explicit Width and Height!
-    int32_t jw = 0, jh = 0;
-    if (getJpegSize(g_logoBuffer, rx, &jw, &jh)) {
-        g_logoDsc.header.cf = LV_COLOR_FORMAT_RAW;
-        g_logoDsc.header.w = jw;
-        g_logoDsc.header.h = jh;
-        Serial.printf("[UI] Parsed physical JPEG dimensions: %lux%lu\n", jw, jh);
-    } else if (getPngSize(g_logoBuffer, rx, &jw, &jh)) {
-        g_logoDsc.header.cf = LV_COLOR_FORMAT_RAW_ALPHA;
-        g_logoDsc.header.w = jw;
-        g_logoDsc.header.h = jh;
-        Serial.printf("[UI] Parsed physical PNG dimensions: %lux%lu\n", jw, jh);
-    } else {
-        Serial.printf("[UI] Failed to parse image dimensions. LVGL decoding might abort.\n");
-    }
-
-    Serial.printf("[UI] MEMFS Driver for 'M': %s\n", lv_fs_is_ready('M') ? "READY" : "NOT READY");
-    Serial.printf("[UI] Logo: %u bytes received (Buffer: %p, DSC Size: %u)\n", (uint32_t)rx, g_logoBuffer, g_logoDsc.data_size);
+    g_logoDsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    g_logoDsc.header.cf = png ? LV_COLOR_FORMAT_RAW_ALPHA : LV_COLOR_FORMAT_RAW;
+    g_logoDsc.header.w = width;
+    g_logoDsc.header.h = height;
+    g_logoDsc.data_size = length;
+    g_logoDsc.data = bytes;
+    lv_image_set_src(g_imgLogo, &g_logoDsc);
     return true;
 }
 
-// ------------------------------------------------------------------
 // Private: Build screens
 // ------------------------------------------------------------------
 static void buildIdleScreen() {
-    g_spinnerLoad = lv_spinner_create(g_screenIdle);
-    lv_obj_set_size(g_spinnerLoad, 80, 80);
-    lv_obj_center(g_spinnerLoad);
-    lv_obj_add_flag(g_spinnerLoad, LV_OBJ_FLAG_HIDDEN);
-
     // --- Issue #9: Overskrift med kran-navn og branch-ikon ---
     // Overskrift (topp, sentrert)
     g_labelTapTitle = lv_label_create(g_screenIdle);
@@ -421,6 +270,9 @@ static void buildIdleScreen() {
     lv_obj_add_flag(g_logoContainer, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_event_cb(g_logoContainer, logoTapCb, LV_EVENT_CLICKED, nullptr);
 
+    g_logoFallback = lv_label_create(g_logoContainer);
+    lv_label_set_text(g_logoFallback, "Registrer tapping");
+    lv_obj_center(g_logoFallback);
     g_imgLogo = lv_image_create(g_logoContainer);
     lv_obj_center(g_imgLogo);
 
@@ -642,6 +494,7 @@ static void buildConfigScreen() {
 // ------------------------------------------------------------------
 static void logoTapCb(lv_event_t* e) {
     (void)e;
+    if (!g_fresh || networkBusy() || g_currentData.isEmpty) return;
     uiShowPourSelector(g_currentData);
 }
 
@@ -649,15 +502,20 @@ static void pourBtnCb(lv_event_t* e) {
     const float* liters = (const float*)lv_event_get_user_data(e);
     if (!liters) return;
     Serial.printf("[UI] Pour: %.2f L\n", *liters);
-    if (postPour(g_currentData.kegId, *liters)) {
-        g_lastRefreshMs = 0; // Force immediate API fetch in main loop
-        uiShowConfirmation();
-    } else {
-        lv_screen_load_anim(g_screenIdle, LV_SCR_LOAD_ANIM_FADE_IN, 200, 0, false);
+    if (g_pourPending || !g_fresh || !g_currentData.kegId[0]) return;
+    if ((int32_t)(millis() - g_nextRefresh) >= 0) {
+        notice("Henter nye data. Velg på nytt.");
+        lv_screen_load(g_screenIdle);
+        return;
+    }
+    if (networkSubmit(Request::Pour, g_currentData.kegId, *liters)) {
+        g_pourPending = true;
+        notice("Registrerer ...", 30000);
     }
 }
 
 static void cancelBtnCb(lv_event_t* e) {
+    if (g_pourPending) return;
     (void)e;
     lv_screen_load_anim(g_screenIdle, LV_SCR_LOAD_ANIM_MOVE_BOTTOM, 200, 0, false);
 }
@@ -669,22 +527,31 @@ static void confirmTimerCb(lv_timer_t* t) {
 }
 
 static void tapSelectedCb(lv_event_t* e) {
+    if (networkBusy()) return;
     int tapId = *(int*)lv_event_get_user_data(e);
     char newId[16];
     snprintf(newId, sizeof(newId), "%d", tapId);
     settingsSetTapId(newId);
     Serial.printf("[UI] Saved new tap ID %s, restarting...\n", newId);
-    delay(100);
     ESP.restart();
 }
 
 static void settingsBtnCb(lv_event_t* e) {
     (void)e;
 
-    // Tøm container for gamle knapper
+    if (!networkSubmit(Request::List)) {
+        notice("Opptatt. Prøv igjen.");
+        return;
+    }
+    lv_obj_clean(g_tapListContainer);
+    lv_label_set_text(lv_label_create(g_tapListContainer), "Henter kraner ...");
+    lv_screen_load_anim(g_screenConfig, LV_SCR_LOAD_ANIM_MOVE_LEFT, 200, 0, false);
+}
+
+static void renderTaps(bool ok) {
     lv_obj_clean(g_tapListContainer);
 
-    if (fetchTapsList(g_tapList)) {
+    if (ok) {
         if (g_tapList.count == 0) {
             lv_obj_t* lbl = lv_label_create(g_tapListContainer);
             lv_label_set_text(lbl, "Ingen kraner funnet");
@@ -727,7 +594,6 @@ static void settingsBtnCb(lv_event_t* e) {
         lv_obj_set_style_text_color(lbl, COL_WHITE, 0);
     }
 
-    lv_screen_load_anim(g_screenConfig, LV_SCR_LOAD_ANIM_MOVE_LEFT, 200, 0, false);
 }
 
 static void cancelConfigBtnCb(lv_event_t* e) {
@@ -736,44 +602,77 @@ static void cancelConfigBtnCb(lv_event_t* e) {
 }
 
 static void rebootBtnCb(lv_event_t* e) {
+    if (networkBusy()) return;
     (void)e;
     Serial.println("[UI] Rebooting requested...");
-    delay(100);
     ESP.restart();
 }
 
-static void branchMainCb(lv_event_t* e) {
-    (void)e;
-    Serial.println("[UI] Switching to Main branch...");
-
-    const char* tapId = settingsGetTapId();
-    if (updateTapBranch(tapId, "main")) {
-        settingsSetTargetBranch("main");
-
-        // Oppdater UI - highlight Main, fjern highlight fra Dev
-        lv_obj_set_style_bg_color(g_btnMain, COL_GREEN, 0);
-        lv_obj_set_style_bg_color(g_btnDev, COL_BTN_BG, 0);
-
-        Serial.println("[UI] Branch switched to Main successfully");
-    } else {
-        Serial.println("[UI] Failed to switch branch");
-    }
+static void branchMainCb(lv_event_t*) {
+    if (networkSubmit(Request::Main)) notice("Oppdaterer ...");
 }
 
-static void branchDevCb(lv_event_t* e) {
-    (void)e;
-    Serial.println("[UI] Switching to Development branch...");
+static void branchDevCb(lv_event_t*) {
+    if (networkSubmit(Request::Development)) notice("Oppdaterer ...");
+}
 
-    const char* tapId = settingsGetTapId();
-    if (updateTapBranch(tapId, "development")) {
-        settingsSetTargetBranch("development");
+void uiPollNetwork() {
+    const uint32_t now = millis();
+    if ((int32_t)(now - g_noticeExpiry) >= 0) {
+        if (g_offline && lv_screen_active() == g_screenIdle) notice("Ingen kontakt. Prøver igjen.");
+        else lv_obj_add_flag(g_networkNotice, LV_OBJ_FLAG_HIDDEN);
+    }
 
-        // Oppdater UI - highlight Dev, fjern highlight fra Main
-        lv_obj_set_style_bg_color(g_btnDev, COL_GREEN, 0);
-        lv_obj_set_style_bg_color(g_btnMain, COL_BTN_BG, 0);
-
-        Serial.println("[UI] Branch switched to Development successfully");
-    } else {
-        Serial.println("[UI] Failed to switch branch");
+    NetworkResult* result = networkPoll();
+    if (result) {
+        switch (result->request) {
+            case Request::Display:
+                g_fresh = result->ok;
+                if (g_offline && result->ok) lv_obj_add_flag(g_networkNotice, LV_OBJ_FLAG_HIDDEN);
+                g_offline = !result->ok;
+                if (result->ok) {
+                    installLogo(result->logo, result->length);
+                    result->logo = nullptr;
+                    uiShowIdle(result->display);
+                    g_nextRefresh = now + DISPLAY_REFRESH_INTERVAL_MS;
+                } else {
+                    notice("Ingen kontakt. Prøver igjen.");
+                    g_nextRefresh = now + 5000;
+                }
+                break;
+            case Request::List:
+                g_tapList = result->list;
+                renderTaps(result->ok);
+                break;
+            case Request::Pour:
+                g_pourPending = false;
+                g_fresh = false;
+                g_nextRefresh = now;
+                if (result->ok) {
+                    lv_obj_add_flag(g_networkNotice, LV_OBJ_FLAG_HIDDEN);
+                    uiShowConfirmation();
+                } else {
+                    notice("Ikke bekreftet. Sjekk loggen.", 7000);
+                    lv_screen_load(g_screenIdle);
+                }
+                break;
+            case Request::Main:
+            case Request::Development: {
+                if (!result->ok) { notice("Oppdatering feilet"); break; }
+                bool dev = result->request == Request::Development;
+                settingsSetTargetBranch(dev ? "development" : "main");
+                lv_obj_set_style_bg_color(g_btnMain, dev ? COL_BTN_BG : COL_GREEN, 0);
+                lv_obj_set_style_bg_color(g_btnDev, dev ? COL_GREEN : COL_BTN_BG, 0);
+                notice("Oppdatert");
+                g_nextRefresh = now;
+                break;
+            }
+        }
+    }
+    if (!networkBusy() && lv_screen_active() == g_screenIdle && (int32_t)(now - g_nextRefresh) >= 0) {
+        if (!networkSubmit(Request::Display)) {
+            g_nextRefresh = now + 5000;
+            notice("Nettverk utilgjengelig");
+        }
     }
 }
