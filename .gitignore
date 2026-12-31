@@ -27,3 +27,6 @@ credentials.h
 .Trashes
 ehthumbs.db
 Thumbs.db
+
+include/gotap_config.h
+include/version.h
